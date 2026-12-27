@@ -288,6 +288,7 @@ class Attention(nn.Module, AttentionLayerBase):
         attn_backend: type[AttentionBackend] | None = None,
         head_size_v: int | None = None,
         query_pre_quantized: bool = False,
+        writes_shared_kv_cache: bool = False,
         **extra_impl_args,
     ) -> None:
         """The KV cache is stored inside this class and is accessed via
@@ -510,6 +511,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 compilation_config.static_forward_context,
             )
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.writes_shared_kv_cache = writes_shared_kv_cache
         # Set by models that write KV before calling attention with key=None.
         self.kv_cache_update_bypass = False
         # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
@@ -611,7 +613,7 @@ class Attention(nn.Module, AttentionLayerBase):
             # Skip this if sharing KV cache with an earlier attention layer.
             if (
                 not self.attn_backend.forward_includes_kv_cache_update
-                and self.kv_sharing_target_layer_name is None
+                and self.writes_kv_cache
                 and key is not None
                 and value is not None
             ):
@@ -632,7 +634,7 @@ class Attention(nn.Module, AttentionLayerBase):
             encoded = _encode_layer_name(self.layer_name)
             if (
                 not self.attn_backend.forward_includes_kv_cache_update
-                and self.kv_sharing_target_layer_name is None
+                and self.writes_kv_cache
                 and key is not None
                 and value is not None
             ):
@@ -649,6 +651,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 unquantized_query=unquantized_query,
             )
         return output.view(-1, hidden_size)
+
+    @property
+    def writes_kv_cache(self) -> bool:
+        return self.kv_sharing_target_layer_name is None or self.writes_shared_kv_cache
 
     def extra_repr(self) -> str:
         s = f"head_size={self.impl.head_size}"

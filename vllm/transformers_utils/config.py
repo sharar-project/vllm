@@ -192,6 +192,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     ops_colqwen3="OpsColQwen3Config",
     qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
     deepseek_vl_v2="DeepseekVLV2Config",
+    dfly2="DFly2Config",
     dory="DoryConfig",
     dots3_note="Dots3NoteConfig",
     eka_v1="EkaV1Config",

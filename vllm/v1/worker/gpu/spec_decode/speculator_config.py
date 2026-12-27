@@ -268,7 +268,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
-            config_format=target.config_format,
+            config_format=cls.draft_config_format(spec),
         )
 
         config_cls = _resolve_checkpoint_config_class(spec, cls)
@@ -327,6 +327,11 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             spec.draft_tensor_parallel_size,
             draft_model_config=spec.draft_model_config,
         )
+
+    @classmethod
+    def draft_config_format(cls, spec: "SpeculativeConfig") -> str:
+        """Config format for the draft `ModelConfig`. Defaults to the target's."""
+        return spec.target_model_config.config_format
 
     @classmethod
     def draft_hf_overrides(
@@ -418,6 +423,10 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
         "hy_v4": "vllm.models.hy_v4.dfly_config.HYV4DFlySpeculatorConfig",
         "hy_v4_flash": (
             "vllm.models.hy_v4_flash.dfly_config.HYV4FlashDFlySpeculatorConfig"
+        ),
+        "mistral5": (
+            "vllm.models.mistral.mistral5.dfly_config."
+            "Mistral5DFlySpeculatorConfig"
         ),
     },
 }
