@@ -26,7 +26,7 @@ class DFly2Config(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         markov_rank: int = 0,
         confidence_head_with_markov: bool = False,
-        enable_confidence_head: bool = True,
+        enable_confidence_head: bool = False,
         enable_hidden_correction: bool = True,
         hidden_correction_intermediate_size: int | None = None,
         enable_logit_correction: bool = False,

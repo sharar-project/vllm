@@ -664,7 +664,11 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                         positions, residual_streams, block_input, sp_residual=True
                     )
             assert block_input is not None and block_input[0][0] is not None
-            if collect_aux and self.end_layer in self.aux_hidden_state_layers:
+            if (
+                collect_aux
+                and get_pp_group().is_last_rank
+                and self.end_layer in self.aux_hidden_state_layers
+            ):
                 final_aux = self.wide_residual_readout.read(residual_streams).to(
                     self.norm.weight.dtype
                 )

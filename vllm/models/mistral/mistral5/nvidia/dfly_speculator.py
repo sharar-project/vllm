@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DFly2 speculator runner for Mistral 5 (NemoChonk-95B-Nano)."""
 
+import os
 from collections.abc import Callable
 from copy import copy
-import os
 from typing import Any, NamedTuple
 
 import torch
@@ -62,7 +62,10 @@ def _resolve_dfly_hc_topk(config: Any) -> int:
         return val
     cfg_val = getattr(config, "hidden_correction_topk", None)
     if cfg_val is not None:
-        return int(cfg_val)
+        val = int(cfg_val)
+        if val < 0:
+            raise ValueError(f"hidden_correction_topk must be >= 0, got {val}")
+        return val
     return _DEFAULT_HC_TOPK
 
 
@@ -314,13 +317,6 @@ class Mistral5DFlySpeculator(DraftModelSpeculator):
         config = super().attn_vllm_config
         config.model_config = copy(self.draft_model_config)
         config.model_config.max_model_len = vllm_config.model_config.max_model_len
-        target_text_config = vllm_config.model_config.hf_text_config
-        draft_hf_config = copy(config.model_config.hf_config)
-        draft_hf_config.dsa_fp8_kv_cache_scale_floor = float(
-            getattr(target_text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)
-        )
-        config.model_config.hf_config = draft_hf_config
-        config.model_config.hf_text_config = draft_hf_config.get_text_config()
         config.parallel_config = copy(vllm_config.parallel_config)
         config.parallel_config.enable_expert_parallel = False
         config.parallel_config.is_moe_model = False
@@ -396,17 +392,12 @@ class Mistral5DFlySpeculator(DraftModelSpeculator):
         ):
             raise ValueError("DFly requires BF16 shared embedding and LM head weights")
         head_dtype_override = _resolve_dfly_lm_head_dtype_override()
-        draft_fp32 = getattr(draft.config, "dfly_enable_lm_head_fp32", None)
         if head_dtype_override is not None:
             draft.logits_processor.head_dtype = head_dtype_override
-        elif draft_fp32 is not None:
-            draft.logits_processor.head_dtype = (
-                torch.float32 if draft_fp32 else self.dtype
-            )
-        elif draft.has_own_lm_head:
-            draft.logits_processor.head_dtype = self.dtype
+        elif getattr(draft.config, "dfly_enable_lm_head_fp32", False):
+            draft.logits_processor.head_dtype = torch.float32
         else:
-            draft.logits_processor.head_dtype = self.vllm_config.model_config.head_dtype
+            draft.logits_processor.head_dtype = self.dtype
         self.use_confidence_head = (
             self.enable_adaptive_verification
             and draft.model.confidence_head is not None
@@ -459,6 +450,16 @@ class Mistral5DFlySpeculator(DraftModelSpeculator):
     @property
     def attn_vllm_config(self) -> VllmConfig:
         return self._draft_vllm_config
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        super().update_max_model_len(max_model_len)
+        self._draft_vllm_config.model_config.max_model_len = max_model_len
+
+    def shutdown(self) -> None:
+        if self.reuse is not None:
+            for attn in self.reuse.index_layers.values():
+                attn.topk_snapshot = None
+        super().shutdown()
 
     def set_attn(
         self,
@@ -740,7 +741,7 @@ class Mistral5DFlySpeculator(DraftModelSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         del attn_metadata, slot_mappings, aux_hidden_states, next_prefill_tokens
-        del dp_sync_state, mm_inputs, is_profile
+        del dp_sync_state, mm_inputs
         batch = input_batch.num_reqs
         query_width = self.num_query_per_req
         count = batch * query_width
@@ -799,4 +800,30 @@ class Mistral5DFlySpeculator(DraftModelSpeculator):
             self._run_query_model(
                 padded_count, metadata, draft_slots, descriptor.cg_mode
             )
+
+        if (
+            is_profile
+            and self.query_model is not None
+            and self.query_model._effective_kxk() > 0
+            and padded_batch > _MAX_KXK_BATCH_SIZE
+        ):
+            kxk_batch = min(padded_batch, _MAX_KXK_BATCH_SIZE)
+            kxk_count = kxk_batch * query_width
+            self._prepare_query(
+                self._dummy_propose_inputs(), 0, kxk_batch, write_slots=with_attn
+            )
+            kxk_metadata = None
+            kxk_slots = None
+            if with_attn:
+                kxk_desc = BatchExecutionDescriptor(
+                    CUDAGraphMode.NONE, kxk_count, kxk_batch
+                )
+                kxk_upper = torch.zeros(kxk_batch, dtype=torch.int32, device="cpu")
+                kxk_metadata, kxk_slots = self._query_attention_state(
+                    kxk_desc, kxk_upper
+                )
+            self._run_query_model(
+                kxk_count, kxk_metadata, kxk_slots, CUDAGraphMode.NONE
+            )
+
         return result

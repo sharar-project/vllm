@@ -73,6 +73,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -1380,7 +1381,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 window_slots,
             )
             return
-        if current_platform.is_cuda() and q.is_cuda and not envs.VLLM_BATCH_INVARIANT:
+        if (
+            HAS_TRITON
+            and current_platform.is_cuda()
+            and q.is_cuda
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
             varlen_gated_delta_net_decode(
                 q,
                 k,

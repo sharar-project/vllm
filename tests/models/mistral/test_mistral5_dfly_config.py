@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for DFly2 HF config and Mistral5DFlySpeculatorConfig."""
 
-import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -243,6 +242,7 @@ def test_dfly2_hf_config_parsing(tmp_path: Path):
     assert cfg.target_kv_layers == [22, 27, 32, 36]
     assert cfg.target_index_layer == [22, 27, 32, 36]
     assert cfg.target_layer_ids == [21, 26, 31, 35]
+    assert DFly2Config().enable_confidence_head is False
 
 
 def test_mistral5_dfly_registry_and_method_lookup(tmp_path: Path):
@@ -339,6 +339,12 @@ def test_mistral5_dfly_validates_nemochonk_constraints(tmp_path: Path):
     Mistral5DFlySpeculatorConfig.adapt_draft_model_config(valid)
     Mistral5DFlySpeculatorConfig.apply_options(valid)
 
+    # Valid context_local_window values
+    for cw in (None, 0, 16):
+        Mistral5DFlySpeculatorConfig.adapt_draft_model_config(
+            _make_spec(tmp_path, draft_overrides={"context_local_window": cw})
+        )
+
     # Valid KV cache dtypes
     for kv_dtype in (None, "auto", "bfloat16", "fp8_ds_mla"):
         Mistral5DFlySpeculatorConfig.apply_options(
@@ -364,6 +370,10 @@ def test_mistral5_dfly_validates_nemochonk_constraints(tmp_path: Path):
         ({"target_kv_layers": [21, 27, 32, 36]}, {}, "full_attention"),
         ({"target_kv_layers": [22, 22, 32, 36]}, {}, "distinct"),
         ({"target_layer_ids": [20, 26, 31, 35]}, {}, "target_layer_ids"),
+        ({"context_local_window": -1}, {}, "context_local_window"),
+        ({"context_local_window": True}, {}, "context_local_window"),
+        ({"context_local_window": "16"}, {}, "context_local_window"),
+        ({"context_local_window": 1.5}, {}, "context_local_window"),
         ({}, {"pp_size": 2}, "pipeline_parallel_size=1"),
         ({}, {"pcp_size": 2}, "prefill_context_parallel_size=1"),
         ({}, {"dcp_size": 2}, "decode_context_parallel_size=1"),

@@ -62,6 +62,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states import init_model_state
 
 SMALL_PATTERN = "M*M*"
+_NEEDS_CUDA = not (current_platform.is_cuda() and torch.cuda.is_available())
 
 
 def _small_mistral5_params() -> dict:
@@ -300,7 +301,7 @@ def test_attention_writes_shared_kv_cache(monkeypatch: pytest.MonkeyPatch):
     ]
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
 def test_mistral5_model_aux_hidden_states_pre_and_post_norm(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -325,7 +326,14 @@ def test_mistral5_model_aux_hidden_states_pre_and_post_norm(
             self.delta = delta
             self.next_wide_reads = None
 
-        def forward(self, positions, residual_streams, block_input=None, *, sp_residual=False):
+        def forward(
+            self,
+            positions,
+            residual_streams,
+            block_input=None,
+            *,
+            sp_residual=False,
+        ):
             del positions, block_input, sp_residual
             update = torch.full(
                 (residual_streams.shape[0], self.input_layernorm.weight.shape[0]),
@@ -334,7 +342,10 @@ def test_mistral5_model_aux_hidden_states_pre_and_post_norm(
                 device=residual_streams.device,
             )
             if self.next_wide_reads is None:
-                return self.attention_wide_residual.write(residual_streams, update), None
+                return (
+                    self.attention_wide_residual.write(residual_streams, update),
+                    None,
+                )
             return self.attention_wide_residual.write_and_read(
                 residual_streams, update, None, self.next_wide_reads()
             )
@@ -434,7 +445,7 @@ def test_mistral5_model_aux_hidden_states_pre_and_post_norm(
         torch.testing.assert_close(sp_t[:2], ref_t[:2])
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
 def test_mistral5_sparse_mqa_topk_snapshot_under_torch_compile():
     device = torch.device("cuda")
     snapshot = torch.full((16, 8), -1, dtype=torch.int32, device=device)
@@ -476,8 +487,9 @@ def test_mistral5_sparse_mqa_topk_snapshot_under_torch_compile():
 
 @pytest.fixture
 def dist_init():
-    import tempfile
     import os
+    import tempfile
+
     from vllm.distributed.parallel_state import (
         destroy_distributed_environment,
         destroy_model_parallel,
@@ -505,7 +517,7 @@ def dist_init():
             os.unlink(temp_file)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
 def test_mistral5_dfly_model_load_flat_angelspec_weights(
     tmp_path: Path, dist_init
 ):
@@ -550,8 +562,12 @@ def test_mistral5_dfly_model_load_flat_angelspec_weights(
         "mtp_fusion.gate": torch.randn(h, dtype=torch.bfloat16),
         "hidden_correction.hidden_norm.weight": torch.randn(h, dtype=torch.bfloat16),
         "hidden_correction.embed_norm.weight": torch.randn(h, dtype=torch.bfloat16),
-        "hidden_correction.gate_proj.weight": torch.randn(h, 2 * h, dtype=torch.bfloat16),
-        "hidden_correction.up_proj.weight": torch.randn(h, 2 * h, dtype=torch.bfloat16),
+        "hidden_correction.gate_proj.weight": torch.randn(
+            h, 2 * h, dtype=torch.bfloat16
+        ),
+        "hidden_correction.up_proj.weight": torch.randn(
+            h, 2 * h, dtype=torch.bfloat16
+        ),
         "hidden_correction.down_proj.weight": torch.randn(h, h, dtype=torch.bfloat16),
         "confidence_head.proj.weight": torch.randn(1, h, dtype=torch.bfloat16),
         "confidence_head.proj.bias": torch.randn(1, dtype=torch.bfloat16),
@@ -636,8 +652,23 @@ def test_mistral5_dfly_model_load_flat_angelspec_weights(
     with pytest.raises(ValueError, match="Missing required DFly weights"):
         draft.load_weights(partial.items())
 
+    # FP32 weights targeting BF16 parameters are cast automatically
+    fp32_state = dict(flat_state)
+    fp32_norm = torch.randn(h, dtype=torch.float32)
+    fp32_state["final_norm.weight"] = fp32_norm
+    draft.load_weights(fp32_state.items())
+    torch.testing.assert_close(
+        draft.model.norm.weight.cpu(), fp32_norm.to(torch.bfloat16)
+    )
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+    # Non-FP32 mismatched dtypes (e.g. float16) still raise ValueError
+    fp16_state = dict(flat_state)
+    fp16_state["final_norm.weight"] = torch.randn(h, dtype=torch.float16)
+    with pytest.raises(ValueError, match="requires torch.bfloat16"):
+        draft.load_weights(fp16_state.items())
+
+
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
 @pytest.mark.parametrize("cache_dtype", ["bfloat16", "fp8_ds_mla"])
 def test_mistral5_dfly_speculator_propose_with_kv_reuse(
     tmp_path: Path,
@@ -671,7 +702,9 @@ def test_mistral5_dfly_speculator_propose_with_kv_reuse(
 
         speculator = Mistral5DFlySpeculator(vllm_config, device)
         draft_cfg = speculator.attn_vllm_config
-        assert draft_cfg.attention_config.sparse_mla_prefill_workspace_factor is not None
+        assert (
+            draft_cfg.attention_config.sparse_mla_prefill_workspace_factor is not None
+        )
         assert draft_cfg.model_config.hf_text_config.dsa_fp8_kv_cache_scale_floor == 0.0
         assert draft_cfg.quant_config is None
         assert draft_cfg.parallel_config.enable_expert_parallel is False
@@ -875,15 +908,17 @@ def test_mistral5_dfly_speculator_propose_with_kv_reuse(
     assert ((draft_tokens >= 0) & (draft_tokens < 1024)).all()
     assert norm_calls == 0
     assert len(captured_target_hidden) == 1
-    torch.testing.assert_close(captured_target_hidden[0][0], last_hidden_states[ctx_len - 1])
+    torch.testing.assert_close(
+        captured_target_hidden[0][0], last_hidden_states[ctx_len - 1]
+    )
     probs = speculator.draft_token_confidence_probs[0]
     assert ((probs > 0.0) & (probs < 1.0)).all()
-    # Verify draft layers wrote KV for query slots 4..7 into block 1 of shared target cache
+    # Verify draft layers wrote KV for query slots 4..7 into block 1 of shared cache
     for src, _ in speculator.reuse.layer_pairs:
         written = src.attn.kv_cache[1, 0, ctx_len : ctx_len + 4]
         assert written.abs().sum().item() > 0
 
-    # Verify inactive request (num_sampled == 0, e.g. chunked prefill tail) emits -1 draft tokens
+    # Verify inactive request (num_sampled == 0) emits -1 draft tokens
     inactive_drafts = speculator.propose(
         input_batch=batch,
         attn_metadata=target_attn_meta,
@@ -901,8 +936,51 @@ def test_mistral5_dfly_speculator_propose_with_kv_reuse(
         inactive_drafts, torch.full((1, 3), -1, dtype=torch.int32, device=device)
     )
 
+    # Verify update_max_model_len keeps _draft_vllm_config in sync and shutdown
+    # clears topk_snapshot hooks on target attention layers.
+    speculator.update_max_model_len(128)
+    assert speculator.attn_vllm_config.model_config.max_model_len == 128
+    assert speculator.max_model_len_gpu.item() == 128
+    speculator.shutdown()
+    for attn in speculator.reuse.index_layers.values():
+        assert attn.topk_snapshot is None
 
-def test_fused_dual_rmsnorm_cat_parity():
+
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
+@pytest.mark.parametrize("d", [128, 3072])
+def test_fused_dual_rmsnorm_cat_parity(d: int):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.mistral.mistral5.nvidia.dfly import fused_dual_rmsnorm_cat
+
+    torch.manual_seed(7 + d)
+    device = torch.device("cuda")
+    with set_current_vllm_config(VllmConfig()):
+        norm_x = RMSNorm(d, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+        norm_y = RMSNorm(d, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        norm_x.weight.copy_(torch.randn(d, device=device, dtype=torch.bfloat16))
+        norm_y.weight.copy_(torch.randn(d, device=device, dtype=torch.bfloat16))
+
+    # Strided x (like blocks[:, 0]) and mixed-dtype y (fp32 target_hidden)
+    blocks = torch.randn(3, 8, d, device=device, dtype=torch.bfloat16)
+    x = blocks[:, 0]
+    y = torch.randn(3, d, device=device, dtype=torch.float32)
+
+    out = fused_dual_rmsnorm_cat(x, y, norm_x, norm_y)
+    ref = torch.cat((norm_x(x), norm_y(y.to(x.dtype))), dim=-1)
+    assert out.shape == (3, 2 * d)
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+    # Empty batch (m=0)
+    x0 = torch.empty(0, d, device=device, dtype=torch.bfloat16)
+    y0 = torch.empty(0, d, device=device, dtype=torch.float32)
+    out0 = fused_dual_rmsnorm_cat(x0, y0, norm_x, norm_y)
+    assert out0.shape == (0, 2 * d)
+    assert out0.dtype == torch.bfloat16
+
+
+def test_fused_dual_rmsnorm_cat_cpu_fallback():
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.models.mistral.mistral5.nvidia.dfly import fused_dual_rmsnorm_cat
 
@@ -915,7 +993,6 @@ def test_fused_dual_rmsnorm_cat_parity():
         norm_x.weight.copy_(torch.randn(d, dtype=torch.bfloat16))
         norm_y.weight.copy_(torch.randn(d, dtype=torch.bfloat16))
 
-    # Strided x (like blocks[:, 0]) and mixed-dtype y (fp32 target_hidden)
     blocks = torch.randn(3, 8, d, dtype=torch.bfloat16)
     x = blocks[:, 0]
     y = torch.randn(3, d, dtype=torch.float32)
@@ -927,10 +1004,53 @@ def test_fused_dual_rmsnorm_cat_parity():
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
+def test_resolve_dfly_env_overrides(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral5.nvidia.dfly import (
+        _resolve_dfly_lm_head_dtype_override,
+    )
+    from vllm.models.mistral.mistral5.nvidia.dfly_speculator import (
+        _resolve_dfly_hc_topk,
+    )
+
+    monkeypatch.delenv("VLLM_DFLY_LM_HEAD_DTYPE", raising=False)
+    assert _resolve_dfly_lm_head_dtype_override() is None
+
+    for raw, expected in (
+        ("", None),
+        ("bf16", torch.bfloat16),
+        ("bfloat16", torch.bfloat16),
+        ("FP32", torch.float32),
+        ("float32", torch.float32),
+    ):
+        monkeypatch.setenv("VLLM_DFLY_LM_HEAD_DTYPE", raw)
+        assert _resolve_dfly_lm_head_dtype_override() is expected
+
+    monkeypatch.setenv("VLLM_DFLY_LM_HEAD_DTYPE", "fp16")
+    with pytest.raises(ValueError, match="Invalid VLLM_DFLY_LM_HEAD_DTYPE"):
+        _resolve_dfly_lm_head_dtype_override()
+
+    monkeypatch.delenv("VLLM_DFLY_HC_TOPK", raising=False)
+    assert _resolve_dfly_hc_topk(SimpleNamespace(hidden_correction_topk=0)) == 0
+    assert _resolve_dfly_hc_topk(SimpleNamespace(hidden_correction_topk=32)) == 32
+    with pytest.raises(ValueError, match="hidden_correction_topk must be >= 0"):
+        _resolve_dfly_hc_topk(SimpleNamespace(hidden_correction_topk=-1))
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA"),
+        ),
+    ],
+)
 @pytest.mark.parametrize("num_steps", [2, 6, 7])
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
 @pytest.mark.parametrize("head_dtype", [torch.float32, torch.bfloat16])
 def test_mistral5_dfly_parallel_kxk_matches_sequential(
+    device_str: str,
     num_steps: int,
     sample_from_anchor: bool,
     head_dtype: torch.dtype,
@@ -941,12 +1061,14 @@ def test_mistral5_dfly_parallel_kxk_matches_sequential(
     from vllm.models.mistral.mistral5.nvidia.dfly import (
         Mistral5DFlyConfidenceHead,
         Mistral5DFlyForCausalLM,
+        fused_dual_rmsnorm_cat,
     )
     from vllm.models.mistral.mistral5.nvidia.dfly_speculator import (
         Mistral5DFlyQueryModel,
     )
 
     torch.manual_seed(123 + num_steps + int(sample_from_anchor))
+    device = torch.device(device_str)
     batch = 3
     vocab = 96
     d = 32
@@ -967,34 +1089,56 @@ def test_mistral5_dfly_parallel_kxk_matches_sequential(
     class _FakeFusion(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.proj = nn.Linear(d, d, bias=False).to(torch.bfloat16)
+            self.proj = nn.Linear(d, d, bias=False).to(
+                device=device, dtype=torch.bfloat16
+            )
 
-        def forward(self, blocks: torch.Tensor, target_hidden: torch.Tensor) -> torch.Tensor:
+        def forward(
+            self, blocks: torch.Tensor, target_hidden: torch.Tensor
+        ) -> torch.Tensor:
             # Mutate blocks[:, 0] in-place (just like Mistral5DFlyFusion slot0)
-            blocks[:, 0] = blocks[:, 0] + 0.1 * self.proj(target_hidden.to(blocks.dtype))
+            delta = 0.1 * self.proj(target_hidden.to(blocks.dtype))
+            blocks[:, 0] = blocks[:, 0] + delta
             return blocks
 
     class _FakeHC(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.w_h = nn.Linear(d, d, bias=False).to(torch.bfloat16)
-            self.w_e = nn.Linear(d, d, bias=False).to(torch.bfloat16)
+            self.hidden_norm = RMSNorm(d, eps=1e-5).to(
+                device=device, dtype=torch.bfloat16
+            )
+            self.embed_norm = RMSNorm(d, eps=1e-5).to(
+                device=device, dtype=torch.bfloat16
+            )
+            self.proj = nn.Linear(2 * d, d, bias=False).to(
+                device=device, dtype=torch.bfloat16
+            )
             with torch.no_grad():
-                self.w_h.weight.mul_(0.05)
-                self.w_e.weight.mul_(0.05)
+                self.proj.weight.mul_(0.05)
 
-        def forward(self, hidden: torch.Tensor, previous_embed: torch.Tensor) -> torch.Tensor:
-            return hidden + self.w_h(hidden) + self.w_e(previous_embed.to(hidden.dtype))
+        def forward(
+            self, hidden: torch.Tensor, previous_embed: torch.Tensor
+        ) -> torch.Tensor:
+            cat = fused_dual_rmsnorm_cat(
+                hidden, previous_embed, self.hidden_norm, self.embed_norm
+            )
+            return hidden + self.proj(cat)
 
     class _FakeBackbone(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.embed_tokens = nn.Embedding(vocab, d).to(torch.bfloat16)
+            self.embed_tokens = nn.Embedding(vocab, d).to(
+                device=device, dtype=torch.bfloat16
+            )
             self.mtp_fusion = _FakeFusion()
             self.hidden_correction = _FakeHC()
-            self.confidence_head = Mistral5DFlyConfidenceHead(d).to(torch.bfloat16)
-            self.norm = RMSNorm(d, eps=1e-5).to(torch.bfloat16)
-            self.proj = nn.Linear(d, d, bias=False).to(torch.bfloat16)
+            self.confidence_head = Mistral5DFlyConfidenceHead(d).to(
+                device=device, dtype=torch.bfloat16
+            )
+            self.norm = RMSNorm(d, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+            self.proj = nn.Linear(d, d, bias=False).to(
+                device=device, dtype=torch.bfloat16
+            )
             self.query_width = qw
             self.sample_from_anchor = sample_from_anchor
 
@@ -1007,17 +1151,19 @@ def test_mistral5_dfly_parallel_kxk_matches_sequential(
     draft.config = SimpleNamespace(vocab_size=vocab, hidden_size=d)
     with set_current_vllm_config(VllmConfig()):
         draft.model = _FakeBackbone()
-        draft.lm_head = _FakeLMHead(torch.randn(vocab, d, dtype=torch.bfloat16))
+        draft.lm_head = _FakeLMHead(
+            torch.randn(vocab, d, device=device, dtype=torch.bfloat16)
+        )
         draft.logits_processor = LogitsProcessor(vocab)
     draft.logits_processor.head_dtype = head_dtype
 
-    input_ids = torch.randint(0, vocab, (batch * qw,), dtype=torch.int32)
-    positions = torch.arange(batch * qw, dtype=torch.int64)
-    target_hidden = torch.randn(batch, d, dtype=torch.bfloat16)
-    active = torch.tensor([True, True, False], dtype=torch.bool)
+    input_ids = torch.randint(0, vocab, (batch * qw,), dtype=torch.int32, device=device)
+    positions = torch.arange(batch * qw, dtype=torch.int64, device=device)
+    target_hidden = torch.randn(batch, d, dtype=torch.bfloat16, device=device)
+    active = torch.tensor([True, True, False], dtype=torch.bool, device=device)
 
-    seq_tokens = torch.zeros(batch, num_steps, dtype=torch.int64)
-    seq_conf = torch.zeros(batch, num_steps, dtype=torch.float32)
+    seq_tokens = torch.zeros(batch, num_steps, dtype=torch.int64, device=device)
+    seq_conf = torch.zeros(batch, num_steps, dtype=torch.float32, device=device)
 
     def _seq_sample(step, sample_in, *, slot_hidden=None, logits_as_input=False):
         del logits_as_input
@@ -1035,9 +1181,9 @@ def test_mistral5_dfly_parallel_kxk_matches_sequential(
         confidence_probs=seq_conf,
     )
 
-    kxk_tokens = torch.zeros(batch, num_steps, dtype=torch.int64)
-    kxk_conf = torch.zeros(batch, num_steps, dtype=torch.float32)
-    # Use K = vocab - 1 so top-K covers virtually the full vocab while activating KxK path
+    kxk_tokens = torch.zeros(batch, num_steps, dtype=torch.int64, device=device)
+    kxk_conf = torch.zeros(batch, num_steps, dtype=torch.float32, device=device)
+    # Use K = vocab - 1 to cover virtually full vocab while exercising KxK path
     qm_kxk = Mistral5DFlyQueryModel(
         draft,
         kxk_tokens,
@@ -1054,7 +1200,9 @@ def test_mistral5_dfly_parallel_kxk_matches_sequential(
         out_seq = qm_seq(input_ids, positions, target_hidden, active).clone()
         out_kxk = qm_kxk(input_ids, positions, target_hidden, active).clone()
 
-    assert torch.equal(out_kxk[2], torch.full((num_steps,), -1, dtype=torch.int64))
+    assert torch.equal(
+        out_kxk[2], torch.full((num_steps,), -1, dtype=torch.int64, device=device)
+    )
     if head_dtype == torch.float32:
         assert torch.equal(out_kxk, out_seq)
         torch.testing.assert_close(kxk_conf, seq_conf, atol=1e-4, rtol=1e-4)
@@ -1099,8 +1247,17 @@ def test_mistral5_sparse_mqa_adaptive_verification_support(tmp_path: Path):
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
-def test_mistral5_varlen_gdp_decode_matches_fla():
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("decay_lower_bound", [None, -2.0])
+@pytest.mark.parametrize("use_num_accepted", [True, False])
+@pytest.mark.parametrize("heads_cfg", [(4, 4), (2, 4)])
+def test_mistral5_varlen_gdp_decode_matches_fla(
+    state_dtype: torch.dtype,
+    decay_lower_bound: float | None,
+    use_num_accepted: bool,
+    heads_cfg: tuple[int, int],
+):
     from vllm.models.mistral.mistral5.nvidia.gdp import (
         compute_log_decay,
         gated_delta_net_decode,
@@ -1111,38 +1268,136 @@ def test_mistral5_varlen_gdp_decode_matches_fla():
 
     torch.manual_seed(17)
     device = torch.device("cuda")
-    h, hk, hv, u, slots = 4, 128, 64, 3, 32
+    h_k, h_v = heads_cfg
+    hk, hv, u, slots = 128, 64, 3, 32
+    num_tokens = 8
 
-    q = torch.randn(8, h, hk, dtype=torch.bfloat16, device=device)
-    k = torch.randn(8, h, u, hk, dtype=torch.bfloat16, device=device)
-    v = torch.randn(8, h, u, hv, dtype=torch.bfloat16, device=device)
-    decay = torch.randn(8, h, dtype=torch.bfloat16, device=device)
-    beta_logits = torch.randn(8, h, u, dtype=torch.bfloat16, device=device)
-    a_log = torch.randn(h, dtype=torch.float32, device=device) * 0.5
-    dt_bias = torch.randn(h, dtype=torch.float32, device=device) * 0.5
-    init_state = torch.randn(slots, h, hv, hk, dtype=torch.float32, device=device) * 0.1
+    q = torch.randn(num_tokens, h_k, hk, dtype=torch.bfloat16, device=device)
+    k = torch.randn(num_tokens, h_k, u, hk, dtype=torch.bfloat16, device=device)
+    v = torch.randn(num_tokens, h_v, u, hv, dtype=torch.bfloat16, device=device)
+    # Strided decay and beta_logits matching w_decay_beta split layout in gdp.py
+    decay_beta = torch.randn(
+        num_tokens, h_v * (1 + u), dtype=torch.bfloat16, device=device
+    )
+    decay, beta_flat = decay_beta.split([h_v, h_v * u], dim=-1)
+    beta_logits = beta_flat.unflatten(-1, (h_v, u))
+    assert not decay.is_contiguous() and not beta_logits.is_contiguous()
+
+    a_log = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
+    dt_bias = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
+    init_state = (
+        torch.randn(slots, h_v, hv, hk, dtype=state_dtype, device=device) * 0.1
+    )
 
     # Ragged 8-slot adaptive batch: seq0=5 tokens, seq1=3 tokens, seq2..7=0 tokens
     si = torch.full((8, 8), -1, dtype=torch.int32, device=device)
     si[0, :5] = torch.arange(1, 6, dtype=torch.int32, device=device)
     si[1, :3] = torch.arange(10, 13, dtype=torch.int32, device=device)
     qsl = torch.tensor([0, 5, 8, 8, 8, 8, 8, 8, 8], dtype=torch.int32, device=device)
-    acc = torch.tensor([2, 1, 1, 1, 1, 1, 1, 1], dtype=torch.int32, device=device)
+    acc = (
+        torch.tensor([2, 1, 1, 1, 1, 1, 1, 1], dtype=torch.int32, device=device)
+        if use_num_accepted
+        else None
+    )
 
     s_ref = init_state.clone()
-    g_ref = compute_log_decay(a_log, decay, dt_bias, None)
+    g_ref = compute_log_decay(a_log, decay, dt_bias, decay_lower_bound)
     o_ref = gated_delta_net_decode(
         q, k, v, g_ref, beta_logits.float().sigmoid(), s_ref, si, qsl, acc
     )
 
     s_tri = init_state.clone()
-    o_tri = torch.empty_like(o_ref)
+    o_tri = torch.full_like(o_ref, float("nan"))
     varlen_gated_delta_net_decode(
-        q, k, v, decay, beta_logits, a_log, dt_bias, None, s_tri, si, qsl, acc, o_tri
+        q,
+        k,
+        v,
+        decay,
+        beta_logits,
+        a_log,
+        dt_bias,
+        decay_lower_bound,
+        s_tri,
+        si,
+        qsl,
+        acc,
+        o_tri,
     )
 
-    torch.testing.assert_close(o_tri, o_ref, atol=1e-3, rtol=1e-3)
-    torch.testing.assert_close(s_tri, s_ref, atol=1e-4, rtol=1e-4)
+    atol = 2e-2 if state_dtype == torch.bfloat16 else 1e-3
+    rtol = 2e-2 if state_dtype == torch.bfloat16 else 1e-3
+    s_atol = 2e-2 if state_dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(o_tri, o_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(s_tri, s_ref, atol=s_atol, rtol=rtol)
+
+
+@pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
+@pytest.mark.parametrize("tail_mode", ["empty", "null", "valid"])
+def test_mistral5_varlen_gdp_decode_null_slot_and_padding_zeroing(
+    tail_mode: str,
+):
+    from vllm.models.mistral.mistral5.nvidia.gdp_varlen_decode import (
+        varlen_gated_delta_net_decode,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    h_k, h_v, hk, hv, u, slots = 2, 4, 128, 64, 2, 16
+    num_tokens = 12
+
+    q = torch.randn(num_tokens, h_k, hk, dtype=torch.bfloat16, device=device)
+    k = torch.randn(num_tokens, h_k, u, hk, dtype=torch.bfloat16, device=device)
+    v = torch.randn(num_tokens, h_v, u, hv, dtype=torch.bfloat16, device=device)
+    decay = torch.randn(num_tokens, h_v, dtype=torch.bfloat16, device=device)
+    beta_logits = torch.randn(num_tokens, h_v, u, dtype=torch.bfloat16, device=device)
+    a_log = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
+    dt_bias = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
+    ssm_state = torch.randn(slots, h_v, hv, hk, dtype=torch.float32, device=device)
+    null_state_before = ssm_state[NULL_BLOCK_ID].clone()
+
+    # seq0: valid [0, 3), seq1: NULL_BLOCK_ID [3, 5), seq2: -1 slot [5, 7)
+    # Trailing CUDA-graph padding tokens follow qsl[-1] < num_tokens == 12
+    if tail_mode == "empty":
+        num_seqs = 4
+        qsl = torch.tensor([0, 3, 5, 7, 7], dtype=torch.int32, device=device)
+        acc = torch.tensor([99, 1, 0, 1], dtype=torch.int32, device=device)
+    elif tail_mode == "null":
+        num_seqs = 3
+        qsl = torch.tensor([0, 3, 5, 7], dtype=torch.int32, device=device)
+        acc = torch.tensor([99, 1, 0], dtype=torch.int32, device=device)
+    else:
+        num_seqs = 4
+        qsl = torch.tensor([0, 3, 5, 7, 9], dtype=torch.int32, device=device)
+        acc = torch.tensor([99, 1, 0, 2], dtype=torch.int32, device=device)
+
+    si = torch.full((num_seqs, 4), -1, dtype=torch.int32, device=device)
+    si[0, :4] = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+    si[1, :2] = NULL_BLOCK_ID
+    # seq2 stays -1 (negative slot)
+    if tail_mode == "valid":
+        si[3, :2] = torch.tensor([6, 7], dtype=torch.int32, device=device)
+
+    out = torch.full(
+        (num_tokens, h_v, hv), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    varlen_gated_delta_net_decode(
+        q, k, v, decay, beta_logits, a_log, dt_bias, -2.0, ssm_state, si, qsl, acc, out
+    )
+
+    # Valid seq0 produces finite non-zero output (and acc=99 clamped to col 3)
+    assert torch.isfinite(out[:3]).all()
+    assert out[:3].abs().sum().item() > 0
+    # NULL_BLOCK_ID seq1 and negative-slot seq2 are zeroed
+    assert torch.equal(out[3:7], torch.zeros_like(out[3:7]))
+    if tail_mode == "valid":
+        assert torch.isfinite(out[7:9]).all()
+        assert out[7:9].abs().sum().item() > 0
+        assert torch.equal(out[9:], torch.zeros_like(out[9:]))
+    else:
+        assert torch.equal(out[7:], torch.zeros_like(out[7:]))
+    # NULL_BLOCK_ID state row was not modified
+    torch.testing.assert_close(ssm_state[NULL_BLOCK_ID], null_state_before)
 
 
 def test_mistral5_dfly_compute_kxk_hc_logits_tp_sharded(

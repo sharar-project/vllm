@@ -55,7 +55,9 @@ def _derive_mistral5_dfly_config(
     ):
         config.head_dtype = target_text.head_dtype
     if getattr(config, "dfly_enable_lm_head_fp32", None) is None:
-        config.dfly_enable_lm_head_fp32 = getattr(config, "head_dtype", None) == "float32"
+        config.dfly_enable_lm_head_fp32 = (
+            getattr(config, "head_dtype", None) == "float32"
+        )
     config.dsa_fp8_kv_cache = bool(getattr(target_text, "dsa_fp8_kv_cache", False))
     config.dsa_fp8_kv_cache_scale_floor = float(
         getattr(target_text, "dsa_fp8_kv_cache_scale_floor", 0.0)
@@ -235,8 +237,18 @@ class Mistral5DFlySpeculatorConfig(DFlySpeculatorConfig):
             raise ValueError("DFly target_hidden_size disagrees with the target")
 
         mask_token_id = getattr(config, "mask_token_id", None)
-        if type(mask_token_id) is not int or not (0 <= mask_token_id < config.vocab_size):
+        if type(mask_token_id) is not int or not (
+            0 <= mask_token_id < config.vocab_size
+        ):
             raise ValueError("DFly mask_token_id is outside the vocabulary")
+
+        context_local_window = getattr(config, "context_local_window", None)
+        if context_local_window is not None and (
+            type(context_local_window) is not int or context_local_window < 0
+        ):
+            raise ValueError(
+                "DFly context_local_window must be None or a non-negative integer"
+            )
 
         enable_hc = bool(getattr(config, "enable_hidden_correction", True))
         hc_inter = getattr(config, "hidden_correction_intermediate_size", None)

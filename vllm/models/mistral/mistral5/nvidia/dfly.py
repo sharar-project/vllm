@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DFly2 draft model and target sparse-MQA reuse for Mistral 5."""
 
+import os
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
-import os
 
 import torch
 from torch import nn
@@ -40,7 +40,6 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.utils import customize_attention_spec
-
 
 if HAS_TRITON:
 
@@ -90,6 +89,7 @@ def fused_dual_rmsnorm_cat(
         not x.is_cuda
         or not y.is_cuda
         or not HAS_TRITON
+        or x.shape != y.shape
         or d > 8192
         or norm_x.weight is None
         or norm_y.weight is None
@@ -129,11 +129,16 @@ def fused_dual_rmsnorm_cat(
 
 def _resolve_dfly_lm_head_dtype_override() -> torch.dtype | None:
     raw = os.environ.get("VLLM_DFLY_LM_HEAD_DTYPE", "").strip().lower()
+    if not raw:
+        return None
     if raw in ("bf16", "bfloat16"):
         return torch.bfloat16
     if raw in ("fp32", "float32"):
         return torch.float32
-    return None
+    raise ValueError(
+        f"Invalid VLLM_DFLY_LM_HEAD_DTYPE={raw!r}; "
+        "expected one of 'bf16', 'bfloat16', 'fp32', 'float32'"
+    )
 
 
 def target_kv_layer_names(
@@ -750,31 +755,35 @@ class Mistral5DFlyForCausalLM(nn.Module):
         owned = (cand_next >= v_start) & (cand_next < v_end)
         local_idx = torch.where(owned, cand_next - v_start, 0)
 
-        w_local = lm_head.weight[local_idx]  # [B, N-1, K, D]
         use_fp32 = self.logits_processor.head_dtype == torch.float32
-        w_compute = w_local.float() if use_fp32 else w_local
-        c1_compute = corr_step1.float() if use_fp32 else corr_step1
-
-        l1 = torch.bmm(c1_compute, w_compute[:, 0].transpose(1, 2)).squeeze(1)
         bias = getattr(lm_head, "bias", None)
-        b_local = None
+
+        w0 = lm_head.weight[local_idx[:, 0]]  # [B, K, D]
+        if use_fp32:
+            w0 = w0.float()
+        c1_compute = corr_step1.float() if use_fp32 else corr_step1
+        l1 = torch.bmm(c1_compute, w0.transpose(1, 2)).squeeze(1)
+        del w0
         if bias is not None:
-            b_local = bias[local_idx]
+            b0 = bias[local_idx[:, 0]]
             if use_fp32:
-                b_local = b_local.float()
-            l1 = l1 + b_local[:, 0]
+                b0 = b0.float()
+            l1 = l1 + b0
         zero = l1.new_zeros(())
         l1 = torch.where(owned[:, 0], l1, zero)
 
         if corr_rest is not None:
-            batch, n_rest, k, d = corr_rest.shape
+            w_rest = lm_head.weight[local_idx[:, 1:]]  # [B, N-2, K, D]
+            if use_fp32:
+                w_rest = w_rest.float()
             cr_compute = corr_rest.float() if use_fp32 else corr_rest
-            lr = torch.bmm(
-                cr_compute.reshape(batch * n_rest, k, d),
-                w_compute[:, 1:].reshape(batch * n_rest, k, d).transpose(1, 2),
-            ).view(batch, n_rest, k, k)
-            if b_local is not None:
-                lr = lr + b_local[:, 1:].unsqueeze(2)
+            lr = torch.matmul(cr_compute, w_rest.transpose(-1, -2))
+            del w_rest
+            if bias is not None:
+                b_rest = bias[local_idx[:, 1:]]
+                if use_fp32:
+                    b_rest = b_rest.float()
+                lr = lr + b_rest.unsqueeze(2)
             lr = torch.where(owned[:, 1:].unsqueeze(2), lr, zero)
         else:
             lr = None
@@ -857,10 +866,16 @@ class Mistral5DFlyForCausalLM(nn.Module):
                         f"Unexpected DFly weight {name!r}, shape={tuple(weight.shape)}"
                     )
                 if weight.dtype != required[name]:
-                    raise ValueError(
-                        f"DFly weight {name} requires {required[name]}, "
-                        f"got {weight.dtype}"
-                    )
+                    if (
+                        weight.dtype == torch.float32
+                        and required[name] == torch.bfloat16
+                    ):
+                        weight = weight.to(torch.bfloat16)
+                    else:
+                        raise ValueError(
+                            f"DFly weight {name} requires {required[name]}, "
+                            f"got {weight.dtype}"
+                        )
                 yield (
                     name if name.startswith("lm_head.") else f"model.{name}",
                     weight,
