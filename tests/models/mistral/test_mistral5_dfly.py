@@ -403,9 +403,7 @@ def test_mistral5_model_aux_hidden_states_pre_and_post_norm(
     # Manually trace residual streams to verify exact pre-attention_norm & pre-norm taps
     s0 = embeds.repeat(1, 3)
     expected_aux0 = model.layers[0].attention_wide_residual.read(s0)
-    s1 = model.layers[0].attention_wide_residual.write(
-        s0, torch.full_like(embeds, 1.5)
-    )
+    s1 = model.layers[0].attention_wide_residual.write(s0, torch.full_like(embeds, 1.5))
     expected_aux1 = model.layers[1].attention_wide_residual.read(s1)
     s2 = model.layers[1].attention_wide_residual.write(
         s1, torch.full_like(embeds, -0.5)
@@ -518,9 +516,7 @@ def dist_init():
 
 
 @pytest.mark.skipif(_NEEDS_CUDA, reason="needs CUDA")
-def test_mistral5_dfly_model_load_flat_angelspec_weights(
-    tmp_path: Path, dist_init
-):
+def test_mistral5_dfly_model_load_flat_angelspec_weights(tmp_path: Path, dist_init):
     del dist_init
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -541,9 +537,7 @@ def test_mistral5_dfly_model_load_flat_angelspec_weights(
             speculative_config=vllm_config.speculative_config,
         )
         with set_current_vllm_config(draft_vllm_cfg):
-            draft = Mistral5DFlyForCausalLM(
-                vllm_config=draft_vllm_cfg, prefix="dfly"
-            )
+            draft = Mistral5DFlyForCausalLM(vllm_config=draft_vllm_cfg, prefix="dfly")
 
     assert draft.logits_processor.head_dtype == torch.float32
     assert draft.get_draft_kv_cache_layer_names() == [
@@ -565,9 +559,7 @@ def test_mistral5_dfly_model_load_flat_angelspec_weights(
         "hidden_correction.gate_proj.weight": torch.randn(
             h, 2 * h, dtype=torch.bfloat16
         ),
-        "hidden_correction.up_proj.weight": torch.randn(
-            h, 2 * h, dtype=torch.bfloat16
-        ),
+        "hidden_correction.up_proj.weight": torch.randn(h, 2 * h, dtype=torch.bfloat16),
         "hidden_correction.down_proj.weight": torch.randn(h, h, dtype=torch.bfloat16),
         "confidence_head.proj.weight": torch.randn(1, h, dtype=torch.bfloat16),
         "confidence_head.proj.bias": torch.randn(1, dtype=torch.bfloat16),
@@ -854,13 +846,16 @@ def test_mistral5_dfly_speculator_propose_with_kv_reuse(
         block_tables.slot_mappings[:, :ctx_len], kv_cache_config
     )
 
-    with torch.inference_mode(), set_forward_context(
-        target_attn_meta,
-        vllm_config,
-        num_tokens=ctx_len,
-        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-        slot_mapping=target_slot_mappings,
-        is_padding=batch.is_padding,
+    with (
+        torch.inference_mode(),
+        set_forward_context(
+            target_attn_meta,
+            vllm_config,
+            num_tokens=ctx_len,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            slot_mapping=target_slot_mappings,
+            is_padding=batch.is_padding,
+        ),
     ):
         last_hidden_states = target(input_ids=input_ids, positions=positions)
 
@@ -879,9 +874,7 @@ def test_mistral5_dfly_speculator_propose_with_kv_reuse(
     h1 = speculator.model.model.mtp_fusion.register_forward_hook(
         lambda _mod, args, _out: captured_target_hidden.append(args[1].detach().clone())
     )
-    h2 = target.model.norm.register_forward_hook(
-        lambda _mod, _args, _out: _inc_norm()
-    )
+    h2 = target.model.norm.register_forward_hook(lambda _mod, _args, _out: _inc_norm())
 
     def _inc_norm() -> None:
         nonlocal norm_calls
@@ -1285,9 +1278,7 @@ def test_mistral5_varlen_gdp_decode_matches_fla(
 
     a_log = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
     dt_bias = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
-    init_state = (
-        torch.randn(slots, h_v, hv, hk, dtype=state_dtype, device=device) * 0.1
-    )
+    init_state = torch.randn(slots, h_v, hv, hk, dtype=state_dtype, device=device) * 0.1
 
     # Ragged 8-slot adaptive batch: seq0=5 tokens, seq1=3 tokens, seq2..7=0 tokens
     si = torch.full((8, 8), -1, dtype=torch.int32, device=device)

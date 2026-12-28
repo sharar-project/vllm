@@ -84,9 +84,7 @@ def _varlen_gdp_decode_kernel(
     if t_start < t_end:
         if HAS_NUM_ACCEPTED:
             acc = tl.load(num_accepted_ptr + seq_idx).to(tl.int64)
-            read_col = tl.minimum(
-                tl.maximum(acc - 1, 0), state_width.to(tl.int64) - 1
-            )
+            read_col = tl.minimum(tl.maximum(acc - 1, 0), state_width.to(tl.int64) - 1)
             read_slot = tl.load(
                 state_indices_ptr + seq_idx * stride_si0 + read_col * stride_si1
             ).to(tl.int64)
@@ -108,9 +106,8 @@ def _varlen_gdp_decode_kernel(
             hv_mask = v_mask[:, None] & k_mask[None, :]
 
             state_base_head = v_head * stride_s1
-            state_offs = (
-                v_offs[:, None].to(tl.int64) * stride_s2
-                + k_offs[None, :].to(tl.int64)
+            state_offs = v_offs[:, None].to(tl.int64) * stride_s2 + k_offs[None, :].to(
+                tl.int64
             )
             h = tl.load(
                 ssm_state_ptr + read_slot * stride_s0 + state_base_head + state_offs,
@@ -126,9 +123,9 @@ def _varlen_gdp_decode_kernel(
 
             for t in range(t_start, t_end):
                 # Log decay: -exp(A_log) * softplus(decay + dt_bias), optionally clamped
-                dec_raw = tl.load(
-                    decay_ptr + t * stride_d0 + v_head * stride_d1
-                ).to(tl.float32)
+                dec_raw = tl.load(decay_ptr + t * stride_d0 + v_head * stride_d1).to(
+                    tl.float32
+                )
                 x = dec_raw + dt_b
                 sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
                 g = neg_exp_a * sp
@@ -154,9 +151,9 @@ def _varlen_gdp_decode_kernel(
                         mask=v_mask,
                         other=0.0,
                     ).to(tl.float32)
-                    b_raw = tl.load(
-                        beta_ptr + b_tok_base + u * stride_b2
-                    ).to(tl.float32)
+                    b_raw = tl.load(beta_ptr + b_tok_base + u * stride_b2).to(
+                        tl.float32
+                    )
                     beta_u = tl.sigmoid(b_raw)
 
                     pred = tl.sum(h * k_u[None, :], axis=1)

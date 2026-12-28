@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DFly2 draft model and target sparse-MQA reuse for Mistral 5."""
 
-import os
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
 
@@ -10,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.activation import SiluAndMul
@@ -128,7 +128,7 @@ def fused_dual_rmsnorm_cat(
 
 
 def _resolve_dfly_lm_head_dtype_override() -> torch.dtype | None:
-    raw = os.environ.get("VLLM_DFLY_LM_HEAD_DTYPE", "").strip().lower()
+    raw = (envs.VLLM_DFLY_LM_HEAD_DTYPE or "").strip().lower()
     if not raw:
         return None
     if raw in ("bf16", "bfloat16"):
@@ -394,9 +394,7 @@ class Mistral5DFlyHiddenCorrection(nn.Module):
     ) -> None:
         super().__init__()
         d = config.hidden_size
-        intermediate = (
-            getattr(config, "hidden_correction_intermediate_size", None) or d
-        )
+        intermediate = getattr(config, "hidden_correction_intermediate_size", None) or d
         self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -519,9 +517,7 @@ class Mistral5DFlyDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(
-            hidden_states, residual
-        )
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 

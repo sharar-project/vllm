@@ -294,6 +294,7 @@ class Mistral5DFlySpeculatorConfig(DFlySpeculatorConfig):
 
         layer_types = getattr(target_text, "layer_types", None)
         topk_pattern = getattr(target_text, "index_topk_pattern", None)
+        validated: dict[str, list[int]] = {}
         for name, selected in (
             ("target_index_layer", indices),
             ("target_kv_layers", kv_layers),
@@ -308,7 +309,8 @@ class Mistral5DFlySpeculatorConfig(DFlySpeculatorConfig):
                 raise ValueError(
                     f"DFly {name} needs one valid target layer per draft layer"
                 )
-            for idx in selected:
+            validated_layers: list[int] = selected
+            for idx in validated_layers:
                 if layer_types is not None and layer_types[idx] != "full_attention":
                     raise ValueError(
                         f"DFly {name} layer {idx} must be sparse full_attention, "
@@ -319,18 +321,28 @@ class Mistral5DFlySpeculatorConfig(DFlySpeculatorConfig):
                         f"DFly {name} layer {idx} must run a full indexer, "
                         f"got {topk_pattern[idx]!r}"
                     )
+            validated[name] = validated_layers
 
-        if len(set(kv_layers)) != num_layers:
+        kv_layer_ids = validated["target_kv_layers"]
+        index_layer_ids = validated["target_index_layer"]
+        if len(set(kv_layer_ids)) != num_layers:
             raise ValueError("DFly requires distinct target KV layers")
-        config.target_index_layer = indices
-        config.target_kv_layers = kv_layers
+        config.target_index_layer = index_layer_ids
+        config.target_kv_layers = kv_layer_ids
 
         target_layer_ids = getattr(config, "target_layer_ids", None)
         if target_layer_ids is not None and list(target_layer_ids) != [
-            layer - 1 for layer in kv_layers
+            layer - 1 for layer in kv_layer_ids
         ]:
             raise ValueError(
                 "DFly target_layer_ids must equal [L - 1 for L in target_kv_layers]"
+            )
+
+        compact_rope_theta = getattr(config, "compact_rope_theta", 0.0)
+        if compact_rope_theta:
+            raise ValueError(
+                "Mistral5 DFly currently supports NoPE only "
+                f"(got compact_rope_theta={compact_rope_theta!r})"
             )
 
         if getattr(spec, "use_confidence_head", None) is False:

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DFly2 speculator runner for Mistral 5 (NemoChonk-95B-Nano)."""
 
-import os
 from collections.abc import Callable
 from copy import copy
 from typing import Any, NamedTuple
@@ -10,6 +9,7 @@ from typing import Any, NamedTuple
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -54,12 +54,11 @@ _MAX_KXK_BATCH_SIZE = 64
 
 def _resolve_dfly_hc_topk(config: Any) -> int:
     """Resolve parallel KxK hidden-correction candidate width K (0 = sequential)."""
-    raw = os.environ.get("VLLM_DFLY_HC_TOPK")
-    if raw is not None and raw.strip() != "":
-        val = int(raw.strip())
-        if val < 0:
-            raise ValueError(f"VLLM_DFLY_HC_TOPK must be >= 0, got {val}")
-        return val
+    env_val = envs.VLLM_DFLY_HC_TOPK
+    if env_val is not None:
+        if env_val < 0:
+            raise ValueError(f"VLLM_DFLY_HC_TOPK must be >= 0, got {env_val}")
+        return env_val
     cfg_val = getattr(config, "hidden_correction_topk", None)
     if cfg_val is not None:
         val = int(cfg_val)

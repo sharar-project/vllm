@@ -374,6 +374,7 @@ def test_mistral5_dfly_validates_nemochonk_constraints(tmp_path: Path):
         ({"context_local_window": True}, {}, "context_local_window"),
         ({"context_local_window": "16"}, {}, "context_local_window"),
         ({"context_local_window": 1.5}, {}, "context_local_window"),
+        ({"compact_rope_theta": 10000.0}, {}, "NoPE only"),
         ({}, {"pp_size": 2}, "pipeline_parallel_size=1"),
         ({}, {"pcp_size": 2}, "prefill_context_parallel_size=1"),
         ({}, {"dcp_size": 2}, "decode_context_parallel_size=1"),
@@ -386,3 +387,18 @@ def test_mistral5_dfly_validates_nemochonk_constraints(tmp_path: Path):
         spec = _make_spec(tmp_path, draft_overrides=draft_ov, **spec_kw)
         with pytest.raises(ValueError, match=err_match):
             Mistral5DFlySpeculatorConfig.adapt_draft_model_config(spec)
+
+
+def test_dfly_env_vars_registered(monkeypatch: pytest.MonkeyPatch):
+    import vllm.envs as envs
+
+    assert "VLLM_DFLY_HC_TOPK" in envs.environment_variables
+    assert "VLLM_DFLY_LM_HEAD_DTYPE" in envs.environment_variables
+    monkeypatch.delenv("VLLM_DFLY_HC_TOPK", raising=False)
+    monkeypatch.delenv("VLLM_DFLY_LM_HEAD_DTYPE", raising=False)
+    assert envs.VLLM_DFLY_HC_TOPK is None
+    assert envs.VLLM_DFLY_LM_HEAD_DTYPE is None
+    monkeypatch.setenv("VLLM_DFLY_HC_TOPK", "32")
+    monkeypatch.setenv("VLLM_DFLY_LM_HEAD_DTYPE", "bf16")
+    assert envs.VLLM_DFLY_HC_TOPK == 32
+    assert envs.VLLM_DFLY_LM_HEAD_DTYPE == "bf16"

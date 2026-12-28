@@ -425,8 +425,7 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
             "vllm.models.hy_v4_flash.dfly_config.HYV4FlashDFlySpeculatorConfig"
         ),
         "mistral5": (
-            "vllm.models.mistral.mistral5.dfly_config."
-            "Mistral5DFlySpeculatorConfig"
+            "vllm.models.mistral.mistral5.dfly_config.Mistral5DFlySpeculatorConfig"
         ),
     },
 }

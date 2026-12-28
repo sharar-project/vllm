@@ -705,9 +705,7 @@ class Mistral5Model(nn.Module, EagleModelMixin):
             output = block_input[0][0]
             assert output is not None
         else:
-            output = self.wide_residual_readout.read_normed(
-                residual_streams, self.norm
-            )
+            output = self.wide_residual_readout.read_normed(residual_streams, self.norm)
         if aux_hidden_states:
             return output, aux_hidden_states
         return output
