@@ -46,9 +46,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -529,13 +531,14 @@ class Mistral5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class Mistral5Model(nn.Module):
+class Mistral5Model(nn.Module, EagleModelMixin):
     """Mistral 5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     sp_residual: SPResidual | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        self.aux_hidden_state_layers = ()
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.layer_specs = get_mistral5_layer_specs(config)
@@ -628,7 +631,7 @@ class Mistral5Model(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -643,22 +646,47 @@ class Mistral5Model(nn.Module):
             residual_streams = intermediate_tensors["hidden_states"]
 
         num_tokens = positions.shape[-1]
+        aux_hidden_states: list[torch.Tensor] = []
+        collect_aux = bool(self.aux_hidden_state_layers)
         if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
             residual_streams = sp_shard(residual_streams)
+            gather, _ = sp_residual_ops(num_tokens)
             with self.sp_residual.active():
                 block_input: tuple[WideReadResult, ...] | None = None
                 for idx in range(self.start_layer, self.end_layer):
                     layer = self.layers[idx]
+                    if collect_aux and idx in self.aux_hidden_state_layers:
+                        aux = layer.attention_wide_residual.read(residual_streams).to(
+                            layer.input_layernorm.weight.dtype
+                        )
+                        aux_hidden_states.append(gather(aux))
                     residual_streams, block_input = layer(
                         positions, residual_streams, block_input, sp_residual=True
                     )
             assert block_input is not None and block_input[0][0] is not None
-            gather, _ = sp_residual_ops(num_tokens)
-            return gather(block_input[0][0])
+            if (
+                collect_aux
+                and get_pp_group().is_last_rank
+                and self.end_layer in self.aux_hidden_state_layers
+            ):
+                final_aux = self.wide_residual_readout.read(residual_streams).to(
+                    self.norm.weight.dtype
+                )
+                aux_hidden_states.append(gather(final_aux))
+            output = gather(block_input[0][0])
+            if aux_hidden_states:
+                return output, aux_hidden_states
+            return output
 
         block_input = None
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
+            if collect_aux and idx in self.aux_hidden_state_layers:
+                aux_hidden_states.append(
+                    layer.attention_wide_residual.read(residual_streams).to(
+                        layer.input_layernorm.weight.dtype
+                    )
+                )
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
@@ -666,11 +694,21 @@ class Mistral5Model(nn.Module):
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
 
+        if collect_aux and self.end_layer in self.aux_hidden_state_layers:
+            aux_hidden_states.append(
+                self.wide_residual_readout.read(residual_streams).to(
+                    self.norm.weight.dtype
+                )
+            )
+
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        if aux_hidden_states:
+            return output, aux_hidden_states
+        return output
 
 
 class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -758,6 +796,7 @@ class Mistral5ForCausalLM(
     Mistral5HybridState,
     SupportsPP,
     MixtureOfExperts,
+    SupportsEagle3,
 ):
     """vLLM-native text CausalLM for Mistral 5."""
 
@@ -878,7 +917,7 @@ class Mistral5ForCausalLM(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

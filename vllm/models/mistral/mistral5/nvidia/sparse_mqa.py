@@ -54,6 +54,7 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fwd,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -64,6 +65,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
@@ -230,6 +232,10 @@ class MistralSparseMQABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return True
+
 
 @dataclass
 class SparseMQAPrefillChunk:
@@ -267,6 +273,15 @@ class SparseMQAMetadata(AttentionMetadata):
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        del kv_cache_spec
+        return max_decode_query_len(vllm_config)
 
     def __init__(
         self,
@@ -710,6 +725,31 @@ if "MISTRAL_SPARSE_MQA" not in AttentionBackendEnum._member_map_:
     register_backend("MISTRAL_SPARSE_MQA")(MistralSparseMQABackend)
 
 
+def _copy_topk_snapshot(
+    topk_indices_buffer: torch.Tensor,
+    topk_snapshot: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    topk_snapshot[:num_tokens].copy_(topk_indices_buffer[:num_tokens])
+
+
+def _copy_topk_snapshot_fake(
+    topk_indices_buffer: torch.Tensor,
+    topk_snapshot: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    del topk_indices_buffer, topk_snapshot, num_tokens
+    return None
+
+
+direct_register_custom_op(
+    op_name="mistral5_copy_topk_snapshot",
+    op_func=_copy_topk_snapshot,
+    mutates_args=["topk_snapshot"],
+    fake_impl=_copy_topk_snapshot_fake,
+)
+
+
 class MistralSparseMQAAttention(nn.Module):
     """Sparse MQA (DSA) attention layer for Mistral 5 (NoPE)."""
 
@@ -722,6 +762,8 @@ class MistralSparseMQAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor,
         prefix: str,
         reduce_results: bool = True,
+        kv_sharing_target_layer_name: str | None = None,
+        writes_shared_kv_cache: bool = False,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
@@ -783,10 +825,21 @@ class MistralSparseMQAAttention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_type=AttentionType.DECODER,
             attn_backend=MistralSparseMQABackend,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            writes_shared_kv_cache=writes_shared_kv_cache,
         )
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        self.topk_snapshot: torch.Tensor | None = None
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        return getattr(self.attn, "topk_indices_buffer", None)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor) -> None:
+        self.attn.topk_indices_buffer = buffer
 
     def forward(
         self,
@@ -802,7 +855,11 @@ class MistralSparseMQAAttention(nn.Module):
                 else hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
-            self.indexer(indexer_input)
+            topk_indices = self.indexer(indexer_input)
+            if self.topk_snapshot is not None:
+                torch.ops.vllm.mistral5_copy_topk_snapshot(
+                    topk_indices, self.topk_snapshot, query.shape[0]
+                )
         attn_output = self.attn(query, key, value)
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output

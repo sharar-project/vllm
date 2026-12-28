@@ -373,6 +373,8 @@ if TYPE_CHECKING:
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
+    VLLM_DFLY_HC_TOPK: int | None = None
+    VLLM_DFLY_LM_HEAD_DTYPE: str | None = None
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
@@ -2467,6 +2469,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # Candidate width K for parallel KxK vocab-only hidden correction in
+    # Mistral5 DFly2 speculative decoding (0 disables parallel KxK and uses
+    # sequential hidden correction; None falls back to config / default 64).
+    "VLLM_DFLY_HC_TOPK": lambda: (
+        int(val.strip())
+        if (val := os.getenv("VLLM_DFLY_HC_TOPK")) is not None and val.strip() != ""
+        else None
+    ),
+    # Optional dtype override for Mistral5 DFly2 LM head logits computation
+    # ("bf16", "bfloat16", "fp32", "float32").
+    "VLLM_DFLY_LM_HEAD_DTYPE": lambda: (
+        val.strip()
+        if (val := os.getenv("VLLM_DFLY_LM_HEAD_DTYPE")) is not None
+        and val.strip() != ""
+        else None
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.

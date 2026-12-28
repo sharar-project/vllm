@@ -57,6 +57,9 @@ from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
 from vllm.models.mistral.mistral5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
+from vllm.models.mistral.mistral5.nvidia.gdp_varlen_decode import (
+    varlen_gated_delta_net_decode,
+)
 from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
@@ -70,6 +73,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -1375,6 +1379,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 num_accepted_tokens,
                 output,
                 window_slots,
+            )
+            return
+        if (
+            HAS_TRITON
+            and current_platform.is_cuda()
+            and q.is_cuda
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            varlen_gated_delta_net_decode(
+                q,
+                k,
+                v,
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+                ssm_state,
+                state_indices,
+                query_start_loc,
+                num_accepted_tokens,
+                output,
             )
             return
         g, beta = self._gates(decay, beta_logits)
